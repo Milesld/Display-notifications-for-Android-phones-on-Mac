@@ -13,6 +13,9 @@ final class NotificationPresenter: NSObject, UNUserNotificationCenterDelegate {
     /// The auto-lock warning's "取消锁屏" action (or a normal click) cancels
     /// the pending timer. The AppDelegate connects this to AutoLockController.
     var onAutoLockCancel: (() -> Void)?
+    /// A reminder's "完成" / "稍后 10 分钟" action, or a plain click to open
+    /// the list. The ReminderCoordinator applies it.
+    var onReminderAction: ((UUID, ReminderNotificationAction) -> Void)?
 
     private let deliveryLock = NSLock()
     private var recentDeliveries: [String: Date] = [:]
@@ -30,13 +33,29 @@ final class NotificationPresenter: NSObject, UNUserNotificationCenterDelegate {
             title: "取消锁屏",
             options: []
         )
-        let category = UNNotificationCategory(
+        let autoLockCategory = UNNotificationCategory(
             identifier: Self.autoLockCategoryIdentifier,
             actions: [cancel],
             intentIdentifiers: [],
             options: []
         )
-        center.setNotificationCategories([category])
+        let done = UNNotificationAction(
+            identifier: ReminderNotification.doneActionIdentifier,
+            title: "完成",
+            options: []
+        )
+        let snooze = UNNotificationAction(
+            identifier: ReminderNotification.snoozeActionIdentifier,
+            title: "稍后 10 分钟",
+            options: []
+        )
+        let reminderCategory = UNNotificationCategory(
+            identifier: ReminderNotification.categoryIdentifier,
+            actions: [done, snooze],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([autoLockCategory, reminderCategory])
         refreshAuthorization()
     }
 
@@ -272,7 +291,39 @@ final class NotificationPresenter: NSObject, UNUserNotificationCenterDelegate {
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        if response.notification.request.content.categoryIdentifier == Self.autoLockCategoryIdentifier {
+        let request = response.notification.request
+        if request.content.categoryIdentifier == ReminderNotification.categoryIdentifier {
+            if let identifier = request.content.userInfo[ReminderNotification.reminderIDKey] as? String,
+               let reminderID = UUID(uuidString: identifier) {
+                let action: ReminderNotificationAction?
+                switch response.actionIdentifier {
+                case ReminderNotification.doneActionIdentifier:
+                    action = .done
+                case ReminderNotification.snoozeActionIdentifier:
+                    action = .snooze
+                case UNNotificationDefaultActionIdentifier:
+                    action = .open
+                default:
+                    action = nil
+                }
+                if let action {
+                    let name: String
+                    switch action {
+                    case .done: name = "完成"
+                    case .snooze: name = "稍后 10 分钟"
+                    case .open: name = "打开列表"
+                    }
+                    AppLogger.info("提醒操作：\(name)（\(request.content.title)）")
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onReminderAction?(reminderID, action)
+                    }
+                }
+            }
+            completionHandler()
+            return
+        }
+
+        if request.content.categoryIdentifier == Self.autoLockCategoryIdentifier {
             let action = response.actionIdentifier
             if action == Self.autoLockCancelActionIdentifier
                 || action == UNNotificationDefaultActionIdentifier {

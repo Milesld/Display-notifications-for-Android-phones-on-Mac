@@ -268,6 +268,102 @@ do {
     check(!AutoLockPolicy.decide(loss(rssi: -70)).shouldArm, "non-arm decisions are reported as such")
 }
 
+do {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+
+    func at(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int) -> Date {
+        calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))!
+    }
+
+    func parts(_ date: Date) -> DateComponents {
+        calendar.dateComponents([.year, .month, .day, .hour, .minute, .weekday], from: date)
+    }
+
+    check(Reminder.Kind.allCases == [.once, .daily, .weekdays, .weekly, .monthly, .yearly], "reminder kinds")
+
+    let once = Reminder(title: "Once", kind: .once, date: at(2026, 12, 12, 9, 30))
+    check(once.nextOccurrence(after: at(2026, 12, 11, 12, 0), calendar: calendar) == at(2026, 12, 12, 9, 30), "once next occurrence")
+    check(once.nextOccurrence(after: at(2026, 12, 13, 12, 0), calendar: calendar) == nil, "past once has no next occurrence")
+    check(once.isExpired(at: at(2026, 12, 13, 12, 0)), "past once is expired")
+    check(!once.isExpired(at: at(2026, 12, 11, 12, 0)), "future once is not expired")
+
+    let daily = Reminder(title: "Daily", kind: .daily, hour: 9, minute: 30)
+    check(daily.nextOccurrence(after: at(2026, 12, 11, 8, 0), calendar: calendar) == at(2026, 12, 11, 9, 30), "daily later today")
+    check(daily.nextOccurrence(after: at(2026, 12, 11, 12, 0), calendar: calendar) == at(2026, 12, 12, 9, 30), "daily tomorrow after time")
+    check(daily.effectiveWeekdays.count == 7, "daily runs every day")
+
+    let workdays = Reminder(title: "Work", kind: .weekdays, hour: 9, minute: 30)
+    check(workdays.nextOccurrence(after: at(2026, 12, 11, 18, 0), calendar: calendar) == at(2026, 12, 14, 9, 30), "workdays skip the weekend")
+    check(workdays.effectiveWeekdays == [2, 3, 4, 5, 6], "workday weekdays")
+
+    let weekly = Reminder(title: "Weekly", kind: .weekly, hour: 14, minute: 0, weekdays: [4])
+    check(weekly.nextOccurrence(after: at(2026, 12, 11, 12, 0), calendar: calendar) == at(2026, 12, 16, 14, 0), "weekly next Wednesday")
+    check(weekly.nextOccurrence(after: at(2026, 12, 16, 15, 0), calendar: calendar) == at(2026, 12, 23, 14, 0), "weekly rolls a week")
+    check(Reminder(title: "Weekly", kind: .weekly, hour: 14, minute: 0, weekdays: [4, 2, 4, 9]).effectiveWeekdays == [2, 4], "weekly weekdays are filtered and sorted")
+
+    let monthly = Reminder(title: "Monthly", kind: .monthly, hour: 9, minute: 0, dayOfMonth: 31)
+    check(monthly.nextOccurrence(after: at(2026, 2, 1, 12, 0), calendar: calendar) == at(2026, 3, 31, 9, 0), "monthly 31 skips February")
+    check(monthly.nextOccurrence(after: at(2026, 12, 11, 12, 0), calendar: calendar) == at(2026, 12, 31, 9, 0), "monthly 31 this month")
+    check(monthly.nextOccurrence(after: at(2026, 12, 31, 10, 0), calendar: calendar) == at(2027, 1, 31, 9, 0), "monthly 31 rolls to January")
+
+    let yearly = Reminder(title: "Yearly", kind: .yearly, hour: 9, minute: 0, dayOfMonth: 29, month: 2)
+    check(yearly.nextOccurrence(after: at(2026, 3, 1, 12, 0), calendar: calendar) == at(2028, 2, 29, 9, 0), "yearly Feb 29 waits for a leap year")
+    let christmas = Reminder(title: "Christmas", kind: .yearly, hour: 9, minute: 0, dayOfMonth: 25, month: 12)
+    check(christmas.nextOccurrence(after: at(2026, 12, 11, 12, 0), calendar: calendar) == at(2026, 12, 25, 9, 0), "yearly later this year")
+    check(christmas.nextOccurrence(after: at(2026, 12, 26, 12, 0), calendar: calendar) == at(2027, 12, 25, 9, 0), "yearly next year")
+
+    let dst = Reminder(title: "DST", kind: .daily, hour: 2, minute: 30)
+    if let dstNext = dst.nextOccurrence(after: at(2026, 3, 7, 12, 0), calendar: calendar) {
+        let dstParts = parts(dstNext)
+        check(dstParts.year == 2026 && dstParts.month == 3 && dstParts.day == 8
+              && dstParts.hour == 3 && dstParts.minute == 0, "DST gap normalizes to 03:00")
+    } else {
+        check(false, "DST gap next occurrence exists")
+    }
+
+    let onceSpecs = once.requestSpecs(calendar: calendar)
+    check(onceSpecs.count == 1, "one request for a one-shot")
+    check(onceSpecs.first?.identifierSuffix == "once" && onceSpecs.first?.repeats == false, "one-shot request suffix")
+    check(onceSpecs.first?.dateComponents.day == 12 && onceSpecs.first?.dateComponents.hour == 9
+          && onceSpecs.first?.dateComponents.minute == 30, "one-shot components")
+    check(onceSpecs.first?.dateComponents.timeZone == calendar.timeZone, "one-shot keeps its time zone")
+    check(onceSpecs.first?.dateComponents.second == once.date.map { calendar.component(.second, from: $0) },
+          "one-shot keeps its seconds so it fires on time")
+
+    let dailySpecs = daily.requestSpecs(calendar: calendar)
+    check(dailySpecs.count == 1 && dailySpecs.first?.identifierSuffix == "daily", "daily uses one request")
+    check(dailySpecs.first?.repeats == true && dailySpecs.first?.dateComponents.hour == 9
+          && dailySpecs.first?.dateComponents.minute == 30, "daily request repeats at its time")
+
+    let workSpecs = workdays.requestSpecs(calendar: calendar)
+    check(workSpecs.count == 5, "workdays use five requests")
+    check(workSpecs.map { $0.identifierSuffix } == ["w2", "w3", "w4", "w5", "w6"], "workday request suffixes")
+
+    let weeklySpecs = Reminder(title: "Weekly", kind: .weekly, hour: 14, minute: 0, weekdays: [2, 4]).requestSpecs(calendar: calendar)
+    check(weeklySpecs.count == 2 && weeklySpecs.map { $0.identifierSuffix } == ["w2", "w4"], "weekly request per day")
+    check(weeklySpecs.first?.repeats == true && weeklySpecs.first?.dateComponents.weekday == 2, "weekly request repeats")
+    let everyDaySpecs = Reminder(title: "All", kind: .weekly, hour: 14, minute: 0, weekdays: [1, 2, 3, 4, 5, 6, 7]).requestSpecs(calendar: calendar)
+    check(everyDaySpecs.count == 1 && everyDaySpecs.first?.identifierSuffix == "daily", "seven weekly days collapse to one request")
+
+    let monthlySpecs = monthly.requestSpecs(calendar: calendar)
+    check(monthlySpecs.count == 1 && monthlySpecs.first?.identifierSuffix == "monthly", "monthly uses one request")
+    check(monthlySpecs.first?.dateComponents.day == 31 && monthlySpecs.first?.repeats == true, "monthly request day")
+    let yearlySpecs = yearly.requestSpecs(calendar: calendar)
+    check(yearlySpecs.count == 1 && yearlySpecs.first?.identifierSuffix == "yearly", "yearly uses one request")
+    check(yearlySpecs.first?.dateComponents.month == 2 && yearlySpecs.first?.dateComponents.day == 29, "yearly request date")
+    check(Reminder(title: "Bad", kind: .weekly, hour: 9, minute: 0, weekdays: []).requestSpecs(calendar: calendar).isEmpty, "weekly without days has no requests")
+    check(Reminder(title: "Bad", kind: .daily, hour: 25, minute: 0).requestSpecs(calendar: calendar).isEmpty, "invalid time has no requests")
+
+    if let encoded = try? JSONEncoder().encode(once),
+       let decoded = try? JSONDecoder().decode(Reminder.self, from: encoded) {
+        check(decoded == once, "reminder JSON round trip")
+    } else {
+        check(false, "reminder JSON round trip")
+    }
+    check(Reminder(title: "Defaults").soundEnabled && Reminder(title: "Defaults").isEnabled, "reminder defaults")
+}
+
 if failures == 0 {
     print("All protocol self-tests passed.")
     exit(0)

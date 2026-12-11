@@ -23,6 +23,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var autoLockDelayMenuItem: NSMenuItem!
     private var cancelAutoLockMenuItem: NSMenuItem!
     private var testAutoLockMenuItem: NSMenuItem!
+    private var reminderMenuItem: NSMenuItem?
+    private var reminderNextMenuItem: NSMenuItem?
+    private var toggleRemindersMenuItem: NSMenuItem?
+
+    private let reminderStore = ReminderStore()
+    private let reminderScheduler = ReminderScheduler()
+    private var reminderCoordinator: ReminderCoordinator!
 
     private lazy var autoLock = AutoLockController(presenter: presenter)
     private lazy var notificationRulesWindow = NotificationRulesWindowController()
@@ -46,10 +53,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         presenter.configure()
         presenter.clearAutoLockWarning()
+        reminderCoordinator = ReminderCoordinator(
+            store: reminderStore,
+            scheduler: reminderScheduler,
+            presenter: presenter
+        )
+        reminderCoordinator.onNextReminderChange = { [weak self] in
+            self?.refreshReminderMenu()
+        }
+        reminderCoordinator.start()
+        // 冒烟测试入口：open --args --show-reminders / --new-reminder
+        let launchArguments = ProcessInfo.processInfo.arguments
+        if launchArguments.contains("--show-reminders") {
+            reminderCoordinator.showWindow()
+        }
+        if launchArguments.contains("--new-reminder") {
+            reminderCoordinator.newReminder()
+        }
         presenter.onAuthorizationChange = { [weak self] granted in
             guard let self else { return }
             self.notificationAllowed = granted
             self.refreshMenu()
+            self.reminderCoordinator?.authorizationDidChange()
         }
         presenter.requestAuthorization()
 
@@ -104,6 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         autoLock.cancel(reason: "应用退出")
+        reminderCoordinator?.stop()
         presenter.clearAutoLockWarning()
         receiver.stop()
         directReceiver.stop()
@@ -252,6 +278,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
+        let reminderItem = NSMenuItem(title: "提醒", action: nil, keyEquivalent: "")
+        let reminderSubmenu = NSMenu()
+        reminderSubmenu.autoenablesItems = false
+
+        let nextItem = NSMenuItem(
+            title: "还没有提醒",
+            action: #selector(showReminderList),
+            keyEquivalent: ""
+        )
+        nextItem.target = self
+        reminderSubmenu.addItem(nextItem)
+        reminderNextMenuItem = nextItem
+
+        let newReminderItem = NSMenuItem(
+            title: "新建提醒…",
+            action: #selector(createReminder),
+            keyEquivalent: "n"
+        )
+        newReminderItem.target = self
+        reminderSubmenu.addItem(newReminderItem)
+
+        let quickReminderItem = NSMenuItem(
+            title: "10 分钟后提醒我",
+            action: #selector(createQuickReminder),
+            keyEquivalent: ""
+        )
+        quickReminderItem.target = self
+        reminderSubmenu.addItem(quickReminderItem)
+
+        let listReminderItem = NSMenuItem(
+            title: "提醒列表…",
+            action: #selector(showReminderList),
+            keyEquivalent: "l"
+        )
+        listReminderItem.target = self
+        reminderSubmenu.addItem(listReminderItem)
+
+        reminderSubmenu.addItem(.separator())
+
+        let toggleRemindersItem = NSMenuItem(
+            title: "暂停全部提醒",
+            action: #selector(toggleAllReminders),
+            keyEquivalent: ""
+        )
+        toggleRemindersItem.target = self
+        reminderSubmenu.addItem(toggleRemindersItem)
+        toggleRemindersMenuItem = toggleRemindersItem
+
+        reminderItem.submenu = reminderSubmenu
+        menu.addItem(reminderItem)
+        reminderMenuItem = reminderItem
+
         let notificationRulesItem = NSMenuItem(
             title: "按 App 设置通知…",
             action: #selector(showNotificationRules),
@@ -348,6 +426,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         reconnectNetworkMenuItem.isEnabled = true
 
         permissionMenuItem.title = presenter.permissionSummary
+        refreshReminderMenu()
+    }
+
+    private func refreshReminderMenu() {
+        guard let reminderMenuItem else { return }
+        let next = reminderCoordinator?.nextReminderLabel
+        let hasReminders = reminderCoordinator?.hasReminders ?? false
+        let allPaused = reminderCoordinator?.allPaused ?? false
+
+        if let next {
+            reminderMenuItem.title = "提醒：\(next)"
+            reminderNextMenuItem?.title = "下一个：\(next)"
+        } else {
+            reminderMenuItem.title = "提醒"
+            if !hasReminders {
+                reminderNextMenuItem?.title = "还没有提醒"
+            } else if allPaused {
+                reminderNextMenuItem?.title = "全部提醒已暂停"
+            } else {
+                reminderNextMenuItem?.title = "没有待提醒的提醒"
+            }
+        }
+
+        toggleRemindersMenuItem?.title = allPaused ? "恢复全部提醒" : "暂停全部提醒"
+        toggleRemindersMenuItem?.isEnabled = hasReminders
     }
 
     private func overallStatus() -> String {
@@ -494,6 +597,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         notificationRulesWindow.present()
     }
 
+    @objc private func showReminderList() {
+        reminderCoordinator.showWindow()
+    }
+
+    @objc private func createReminder() {
+        reminderCoordinator.newReminder()
+    }
+
+    @objc private func createQuickReminder() {
+        reminderCoordinator.newReminder(prefilledDate: Date().addingTimeInterval(600))
+    }
+
+    @objc private func toggleAllReminders() {
+        reminderCoordinator.toggleAll()
+        refreshReminderMenu()
+    }
+
     @objc private func sendTestNotification() {
         presenter.refreshAuthorization()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
@@ -518,16 +638,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openNotificationSettings() {
-        let urls = [
-            "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
-            "x-apple.systempreferences:com.apple.preference.notifications"
-        ]
-        for string in urls {
-            if let url = URL(string: string), NSWorkspace.shared.open(url) {
-                return
-            }
+        if !SystemSettings.openNotificationSettings() {
+            showAlert(title: "无法打开设置", message: "请手动打开系统设置 > 通知 > 通知桥。")
         }
-        showAlert(title: "无法打开设置", message: "请手动打开系统设置 > 通知 > 通知桥。")
     }
 
     @objc private func showHelp() {
@@ -552,6 +665,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         • 锁屏只调用屏幕锁定接口：优先 loginwindow 的 SACLockScreenImmediate，旧系统回退 CGSession -suspend。不会用系统睡眠或显示器睡眠代替；两者都不可用时直接报告锁屏失败。
         • 锁屏后 Mac 仍在运行；显示器可能按系统空闲设置熄灭，那是显示器睡眠，不是系统睡眠。
         • BLE 无法分辨是手机离开还是你带着 Mac 离开手机。锁屏前会发带「取消锁屏」按钮的通知，菜单里也能取消。
+
+        本机提醒（不依赖手机）：
+        • 菜单「提醒」子菜单可以新建提醒，支持不重复、每天、工作日、每周、每月某日、每年某日。
+        • 提醒只保存在这台 Mac 上，不经过手机，也不走 BLE/局域网；退出通知桥后，系统仍会按时投递。
+        • 到点显示横幅并播放提示音（可在编辑窗口关掉声音，只进通知中心）；通知上可以直接「完成」或「稍后 10 分钟」。
+        • 「提醒列表…」里可以编辑、暂停、删除；暂停全部提醒后不会投递，恢复后按原时间重新安排。
+        • 修改系统时间、切换时区或从睡眠唤醒后，会自动重排即将到来的提醒。
 
         通知只有通知中心、没有横幅？
         • 先确认系统设置 → 通知 → 通知桥 的样式是「横幅」或「提醒」。
